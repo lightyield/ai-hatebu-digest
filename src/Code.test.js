@@ -91,7 +91,10 @@ const {
   runCron,
   getAvailableGeminiModels,
   supportsThinkingBudgetZero,
+  getThinkingConfigForModel,
   isGeminiAuthOrKeyError,
+  resolveRedirectUrl,
+  fetchArticlePageSafely,
   extractPlainTextFromHtml,
   isHtmlOrTextContentType,
   syncAndNotify,
@@ -1043,7 +1046,99 @@ describe('syncAndNotify()', () => {
     expect(geminiUrlsCalled[2]).toContain('gemini-2.5-flash:generateContent'); // 2件目は最初から標準モデルを呼び出す
   });
 
-  it('処理時間が2分00秒（120秒）を超過した場合、残りの記事の処理を安全に中断して正常終了する', () => {
+  it('フォールバックモデルが20秒超の低速応答で成功した場合は次回記事の先頭へ昇格させず、元の軽量モデルから再試行する', () => {
+    const articles = [
+      { url: 'https://example.com/article1', title: '記事1' },
+      { url: 'https://example.com/article2', title: '記事2' },
+    ];
+    setupXmlServiceMock(articles);
+
+    let currentTime = 1000;
+    jest.spyOn(Date, 'now').mockImplementation(() => currentTime);
+
+    const geminiUrlsCalled = [];
+    let liteCalls = 0;
+    global.UrlFetchApp.fetch.mockImplementation((url) => {
+      if (url === mockProps.HATENA_RSS_URL) {
+        return {
+          getContentText: jest.fn(() => buildRssXml(articles)),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url.includes('models?key=')) {
+        return {
+          getContentText: jest.fn(() => JSON.stringify({
+            models: [
+              { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+            ]
+          })),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url === articles[0].url || url === articles[1].url) {
+        return {
+          getContentText: jest.fn(() => '<html><body>' + '十分な長さの記事本文。'.repeat(30) + '</body></html>'),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url.includes(':generateContent')) {
+        geminiUrlsCalled.push(url);
+        if (url.includes('gemini-3.5-flash-lite:generateContent')) {
+          liteCalls++;
+          // 1件目では一時的503が2回発生し、2件目では復旧して高速成功する
+          if (liteCalls <= 2) {
+            currentTime += 1500;
+            return {
+              getContentText: jest.fn(() => '{"error":{"code":503,"message":"high demand"}}'),
+              getResponseCode: jest.fn(() => 503),
+            };
+          }
+          currentTime += 2000;
+          return {
+            getContentText: jest.fn(() => JSON.stringify({
+              candidates: [{ content: { parts: [{ text: '2件目はLiteモデルで高速要約' }] } }]
+            })),
+            getResponseCode: jest.fn(() => 200),
+          };
+        }
+        // gemini-3.8-flash は 35秒（> 20秒）かかって成功する低速フォールバック
+        currentTime += 35000;
+        return {
+          getContentText: jest.fn(() => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '1件目は低速フォールバックで要約' }] } }]
+          })),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url.includes('b.hatena.ne.jp')) {
+        return {
+          getContentText: jest.fn(() => JSON.stringify({ bookmarks: [] })),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      return {
+        getContentText: jest.fn(() => 'ok'),
+        getResponseCode: jest.fn(() => 200),
+      };
+    });
+
+    try {
+      const count = syncAndNotify();
+      expect(count).toBe(2);
+      // 1件目: lite(503) -> lite(503) -> 3.8-flash(35秒成功・昇格しない)
+      // 2件目: 再び先頭の lite から試行し高速成功する
+      expect(geminiUrlsCalled.length).toBe(4);
+      expect(geminiUrlsCalled[0]).toContain('gemini-3.5-flash-lite:generateContent');
+      expect(geminiUrlsCalled[1]).toContain('gemini-3.5-flash-lite:generateContent');
+      expect(geminiUrlsCalled[2]).toContain('gemini-3.8-flash:generateContent');
+      expect(geminiUrlsCalled[3]).toContain('gemini-3.5-flash-lite:generateContent');
+    } finally {
+      Date.now.mockRestore();
+    }
+  });
+
+  it('処理時間が1分30秒（90秒）を超過した場合、残りの記事の処理を安全に中断して正常終了する', () => {
     const articles = [
       { url: 'https://example.com/article1', title: '記事1' },
       { url: 'https://example.com/article2', title: '記事2' },
@@ -1055,7 +1150,7 @@ describe('syncAndNotify()', () => {
     let currentTime = 1000;
     jest.spyOn(Date, 'now').mockImplementation(() => currentTime);
     mockSheet.insertRowBefore.mockImplementation(() => {
-      currentTime = 125000; // 1件目保存完了後に125秒経過（> 120秒）へ進める
+      currentTime = 95000; // 1件目保存完了後に95秒経過（> 90秒）へ進める
     });
 
     try {
@@ -1149,8 +1244,8 @@ describe('syncAndNotify()', () => {
       if (passedLoopCheck) {
         return 145000; // スクレイピング判定以降は145秒経過（> 140秒）
       }
-      if (currentTime === 110000) {
-        passedLoopCheck = true; // 記事ループ先頭チェック（120秒）を通過
+      if (currentTime === 80000) {
+        passedLoopCheck = true; // 記事ループ先頭チェック（90秒）を通過
       }
       return currentTime;
     });
@@ -1163,8 +1258,8 @@ describe('syncAndNotify()', () => {
         };
       }
       if (url.includes('models?key=')) {
-        // モデル一覧取得後に時刻を110秒へ進める（記事ループ先頭の120秒判定は通過する）
-        currentTime = 110000;
+        // モデル一覧取得後に時刻を80秒へ進める（記事ループ先頭の90秒判定は通過する）
+        currentTime = 80000;
         return {
           getContentText: jest.fn(() => JSON.stringify({
             models: [{ name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] }]
@@ -1271,7 +1366,7 @@ describe('syncAndNotify()', () => {
     }
   });
 
-  it('Slack通知送信前に4分00秒（240秒）を超過した場合、Slack通知のfetchをスキップしスプレッドシートに保存する', () => {
+  it('Slack通知送信前に4分00秒（240秒）を超過した場合、Slack通知のfetchをスキップし次回再処理のためスプレッドシートへは保存しない', () => {
     const articles = [
       { url: 'https://example.com/article1', title: '記事1' },
     ];
@@ -1325,15 +1420,14 @@ describe('syncAndNotify()', () => {
 
     try {
       const count = syncAndNotify();
-      expect(count).toBe(1);
+      expect(count).toBe(0);
 
       // Slack通知のfetchは呼ばれない
       const slackCalls = global.UrlFetchApp.fetch.mock.calls.filter(call => call[0] === mockProps.SLACK_WEBHOOK_URL);
       expect(slackCalls.length).toBe(0);
 
-      // スプレッドシートには保存される
-      expect(mockSheet.insertRowBefore).toHaveBeenCalledWith(1);
-      expect(mockSheet.getRange().setValue).toHaveBeenCalledWith(articles[0].url);
+      // 未通知記事のサイレント欠落を防ぐため、スプレッドシートへは保存せず次回実行へ回す
+      expect(mockSheet.insertRowBefore).not.toHaveBeenCalled();
     } finally {
       Date.now.mockRestore();
     }
@@ -1598,7 +1692,7 @@ describe('syncAndNotify()', () => {
     expect(JSON.parse(slackCalls[1][1].payload).blocks[3].text.text).toContain('thinkingConfig除外で要約成功');
   });
 
-  it('Gemini 3.x系など2.5系以外のモデルでは最初から thinkingConfig を付与せずにリクエストする', () => {
+  it('Gemini 3.x系モデルには thinkingLevel: "MINIMAL" を付与してリクエストする', () => {
     const articles = [
       { url: 'https://example.com/article1', title: '記事1' },
     ];
@@ -1654,12 +1748,71 @@ describe('syncAndNotify()', () => {
     const count = syncAndNotify();
     expect(count).toBe(1);
     expect(geminiPayloads.length).toBe(1);
-    expect(geminiPayloads[0].generationConfig.thinkingConfig).toBeUndefined();
+    expect(geminiPayloads[0].generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
     expect(geminiPayloads[0].generationConfig.maxOutputTokens).toBe(2048);
 
     const slackCalls = global.UrlFetchApp.fetch.mock.calls.filter(call => call[0] === mockProps.SLACK_WEBHOOK_URL);
     expect(slackCalls.length).toBe(1);
     expect(JSON.parse(slackCalls[0][1].payload).blocks[3].text.text).toContain('3.5-flash-liteで1発成功');
+  });
+
+  it('omni系・2.0系など思考抑制対象外のモデルでは最初から thinkingConfig を付与せずにリクエストする', () => {
+    const articles = [
+      { url: 'https://example.com/article1', title: '記事1' },
+    ];
+    setupXmlServiceMock(articles);
+
+    const geminiPayloads = [];
+    global.UrlFetchApp.fetch.mockImplementation((url, options) => {
+      if (url === mockProps.HATENA_RSS_URL) {
+        return {
+          getContentText: jest.fn(() => buildRssXml(articles)),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url.includes('models?key=')) {
+        return {
+          getContentText: jest.fn(() => JSON.stringify({
+            models: [
+              { name: 'models/gemini-omni-1.2-flash', supportedGenerationMethods: ['generateContent'] },
+            ]
+          })),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url === articles[0].url) {
+        return {
+          getContentText: jest.fn(() => '<html><body>' + '十分な長さの記事本文。'.repeat(30) + '</body></html>'),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url.includes(':generateContent')) {
+        const parsed = JSON.parse(options.payload);
+        geminiPayloads.push(parsed);
+        return {
+          getContentText: jest.fn(() => JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'omniモデルで成功' }] } }]
+          })),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      if (url.includes('b.hatena.ne.jp')) {
+        return {
+          getContentText: jest.fn(() => JSON.stringify({ bookmarks: [] })),
+          getResponseCode: jest.fn(() => 200),
+        };
+      }
+      return {
+        getContentText: jest.fn(() => 'ok'),
+        getResponseCode: jest.fn(() => 200),
+      };
+    });
+
+    const count = syncAndNotify();
+    expect(count).toBe(1);
+    expect(geminiPayloads.length).toBe(1);
+    expect(geminiPayloads[0].generationConfig.thinkingConfig).toBeUndefined();
+    expect(geminiPayloads[0].generationConfig.maxOutputTokens).toBe(2048);
   });
 
   it('2.5系モデルでエラー文言に"thinking"を含まない汎用HTTP 400 (INVALID_ARGUMENT) が返っても thinkingConfig を除外して再試行し成功する', () => {
@@ -1734,7 +1887,7 @@ describe('syncAndNotify()', () => {
     expect(JSON.parse(slackCalls[0][1].payload).blocks[3].text.text).toContain('汎用400から除外再試行で成功');
   });
 
-  it('先頭モデルが thinkingConfig なしでも HTTP 400 を返した場合、次候補モデルへフォールバックして要約に成功する', () => {
+  it('先頭モデルが thinkingConfig あり・なし両方で HTTP 400 を返した場合、次候補モデルへフォールバックして要約に成功する', () => {
     const articles = [
       { url: 'https://example.com/article1', title: '記事1' },
     ];
@@ -1798,7 +1951,7 @@ describe('syncAndNotify()', () => {
 
     const count = syncAndNotify();
     expect(count).toBe(1);
-    expect(triedModels).toEqual(['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+    expect(triedModels).toEqual(['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.8-flash']);
 
     const slackCalls = global.UrlFetchApp.fetch.mock.calls.filter(call => call[0] === mockProps.SLACK_WEBHOOK_URL);
     expect(slackCalls.length).toBe(1);
@@ -1884,12 +2037,112 @@ describe('supportsThinkingBudgetZero() & isGeminiAuthOrKeyError()', () => {
     expect(supportsThinkingBudgetZero(null)).toBe(false);
   });
 
+  it('getThinkingConfigForModel() は2.5系に thinkingBudget: 0、3.x以降に thinkingLevel: MINIMAL、その他に null を返す', () => {
+    expect(getThinkingConfigForModel('gemini-2.5-flash-lite')).toEqual({ thinkingBudget: 0 });
+    expect(getThinkingConfigForModel('gemini-2.5-flash')).toEqual({ thinkingBudget: 0 });
+    expect(getThinkingConfigForModel('gemini-3.5-flash-lite')).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(getThinkingConfigForModel('gemini-3.8-flash')).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(getThinkingConfigForModel('gemini-3-flash-preview')).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(getThinkingConfigForModel('gemini-4.0-flash')).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(getThinkingConfigForModel('gemini-omni-1.2-flash')).toBeNull();
+    expect(getThinkingConfigForModel('gemini-2.0-flash')).toBeNull();
+    expect(getThinkingConfigForModel('')).toBeNull();
+    expect(getThinkingConfigForModel(null)).toBeNull();
+  });
+
   it('APIキー不正や権限エラーのレスポンス本文を正しく判定する', () => {
     expect(isGeminiAuthOrKeyError('{"error":{"message":"API key not valid."}}')).toBe(true);
     expect(isGeminiAuthOrKeyError('{"details":[{"reason":"API_KEY_INVALID"}]}')).toBe(true);
     expect(isGeminiAuthOrKeyError('{"error":{"status":"PERMISSION_DENIED"}}')).toBe(true);
     expect(isGeminiAuthOrKeyError('{"error":{"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}')).toBe(false);
     expect(isGeminiAuthOrKeyError('')).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------
+// resolveRedirectUrl / fetchArticlePageSafely
+// ------------------------------------------------------------
+describe('resolveRedirectUrl() & fetchArticlePageSafely()', () => {
+  it('Location ヘッダー（絶対URL・プロトコル相対・ルート相対・相対パス・クエリ）を正しく解決し、非http(s)スキームは拒否する', () => {
+    expect(resolveRedirectUrl('https://example.com/a/b/page.html', 'https://other.jp/x')).toBe('https://other.jp/x');
+    expect(resolveRedirectUrl('https://example.com/a/b/page.html', '//cdn.example.com/news')).toBe('https://cdn.example.com/news');
+    expect(resolveRedirectUrl('https://example.com/a/b/page.html', '/announcement/2382/')).toBe('https://example.com/announcement/2382/');
+    expect(resolveRedirectUrl('https://example.com/a/b/page.html', 'next.html')).toBe('https://example.com/a/b/next.html');
+    expect(resolveRedirectUrl('https://example.com/a/b/page.html', '?page=2')).toBe('https://example.com/a/b/page.html?page=2');
+    expect(resolveRedirectUrl('https://example.com/a', 'javascript:alert(1)')).toBe('');
+    expect(resolveRedirectUrl('https://example.com/a', 'mailto:test@example.com')).toBe('');
+    expect(resolveRedirectUrl('https://example.com/a', '')).toBe('');
+  });
+
+  it('followRedirects: false で最大3ホップまでのリダイレクトを手動追跡し最終レスポンスを返す', () => {
+    const fetchCalls = [];
+    global.UrlFetchApp.fetch.mockImplementation((url, options) => {
+      fetchCalls.push({ url, options });
+      if (url === 'https://example.com/start') {
+        return {
+          getResponseCode: jest.fn(() => 301),
+          getHeaders: jest.fn(() => ({ Location: '/step2' })),
+        };
+      }
+      if (url === 'https://example.com/step2') {
+        return {
+          getResponseCode: jest.fn(() => 302),
+          getHeaders: jest.fn(() => ({ location: 'https://final.example.jp/article' })),
+        };
+      }
+      return {
+        getResponseCode: jest.fn(() => 200),
+        getHeaders: jest.fn(() => ({ 'Content-Type': 'text/html; charset=utf-8' })),
+        getContentText: jest.fn(() => '<html><body>最終ページ本文</body></html>'),
+      };
+    });
+
+    const result = fetchArticlePageSafely('https://example.com/start', Date.now(), 140000, 3);
+    expect(result.ok).toBe(true);
+    expect(result.redirectCount).toBe(2);
+    expect(result.finalUrl).toBe('https://final.example.jp/article');
+    expect(result.response.getResponseCode()).toBe(200);
+    expect(fetchCalls.length).toBe(3);
+    fetchCalls.forEach(call => {
+      expect(call.options).toEqual({ muteHttpExceptions: true, followRedirects: false });
+    });
+  });
+
+  it('リダイレクト回数が上限（3回）を超えた場合は安全に中断しスキップ理由を返す', () => {
+    global.UrlFetchApp.fetch.mockImplementation((url) => ({
+      getResponseCode: jest.fn(() => 302),
+      getHeaders: jest.fn(() => ({ Location: `${url}/next` })),
+    }));
+
+    const result = fetchArticlePageSafely('https://example.com/loop', Date.now(), 140000, 3);
+    expect(result.ok).toBe(false);
+    expect(result.redirectCount).toBe(3);
+    expect(result.skipReason).toContain('リダイレクト回数が上限（3回）を超えた');
+    // 初回 + 3ホップ追跡 = 計4回fetchして4回目も302だった時点で打ち切り
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('リダイレクト追跡中に安全閾値（maxScrapeTimeMs）を超過した場合は次ホップをfetchせず中断する', () => {
+    let currentTime = 1000;
+    jest.spyOn(Date, 'now').mockImplementation(() => currentTime);
+
+    global.UrlFetchApp.fetch.mockImplementation(() => {
+      // 1ホップ目の応答で 145秒経過へ進める
+      currentTime = 146000;
+      return {
+        getResponseCode: jest.fn(() => 301),
+        getHeaders: jest.fn(() => ({ Location: 'https://example.com/hop2' })),
+      };
+    });
+
+    try {
+      const result = fetchArticlePageSafely('https://example.com/hop1', 1000, 140000, 3);
+      expect(result.ok).toBe(false);
+      expect(result.skipReason).toContain('実行時間の制限に近づいたため');
+      expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      Date.now.mockRestore();
+    }
   });
 });
 

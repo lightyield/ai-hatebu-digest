@@ -172,14 +172,33 @@ const IN_PROGRESS_ARTICLE_KEY = 'IN_PROGRESS_ARTICLE';
 
 /**
  * thinkingConfig: { thinkingBudget: 0 } を適用する対象モデルかどうかを判定する
- * Gemini 2.5系では思考トークン抑制に有効だが、3.x系やomni系等では
- * INVALID_ARGUMENT (HTTP 400) となるケースがあるため2.5系のみに限定する
+ * Gemini 2.5系では思考トークン抑制に thinkingBudget: 0 が有効。
  * @param {string} modelName
  * @returns {boolean}
  */
 function supportsThinkingBudgetZero(modelName) {
   if (!modelName || typeof modelName !== 'string') return false;
   return /^gemini-2\.5-/i.test(modelName);
+}
+
+/**
+ * モデル世代に応じた思考抑制用 thinkingConfig を返す
+ * - Gemini 2.5系: { thinkingBudget: 0 }
+ * - Gemini 3.x以降（数値メジャーバージョン3以上）: { thinkingLevel: 'MINIMAL' }
+ * - その他（2.0系・omni系等）: null
+ * @param {string} modelName
+ * @returns {Object|null}
+ */
+function getThinkingConfigForModel(modelName) {
+  if (!modelName || typeof modelName !== 'string') return null;
+  if (supportsThinkingBudgetZero(modelName)) {
+    return { thinkingBudget: 0 };
+  }
+  const match = modelName.match(/^gemini-(\d+)(?:\.\d+)?-/i);
+  if (match && parseInt(match[1], 10) >= 3) {
+    return { thinkingLevel: 'MINIMAL' };
+  }
+  return null;
 }
 
 /**
@@ -296,15 +315,122 @@ function extractPlainTextFromHtml(rawHtml, maxRawLength = 200000, maxOutputLengt
   return html.substring(0, maxOutputLength);
 }
 
+/**
+ * リダイレクト先の Location ヘッダー値を元URL基準で絶対URLへ解決する（GAS V8環境互換・URLクラス非依存）
+ * @param {string} baseUrl
+ * @param {string} location
+ * @returns {string} 解決後の http(s) URL（解決不能・非http(s)スキーム時は空文字）
+ */
+function resolveRedirectUrl(baseUrl, location) {
+  if (!location || typeof location !== 'string') return '';
+  const trimmed = location.trim();
+  if (!trimmed) return '';
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  const baseMatch = String(baseUrl || '').match(/^(https?:)\/\/([^/?#]+)(\/[^?#]*)?/i);
+  if (!baseMatch) return '';
+  const protocol = baseMatch[1];
+  const host = baseMatch[2];
+  const basePath = baseMatch[3] || '/';
+
+  if (trimmed.startsWith('//')) {
+    return `${protocol}${trimmed}`;
+  }
+  if (trimmed.startsWith('/')) {
+    return `${protocol}//${host}${trimmed}`;
+  }
+  // 非http(s)スキーム（mailto:, javascript: 等）を拒否
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed.startsWith('?')) {
+    return `${protocol}//${host}${basePath}${trimmed}`;
+  }
+  const lastSlash = basePath.lastIndexOf('/');
+  const baseDir = lastSlash >= 0 ? basePath.substring(0, lastSlash + 1) : '/';
+  return `${protocol}//${host}${baseDir}${trimmed}`;
+}
+
+/**
+ * 記事ページをリダイレクト手動制御＋ホップ間タイムアウトガード付きで安全に取得する
+ * GAS のデフォルト自動リダイレクト（最大20回）による長時間ハングを防止する
+ * @param {string} initialUrl
+ * @param {number} startTime
+ * @param {number} maxScrapeTimeMs
+ * @param {number} [maxRedirects=3]
+ * @returns {{ ok: boolean, response?: Object, finalUrl: string, redirectCount: number, skipReason?: string }}
+ */
+function fetchArticlePageSafely(initialUrl, startTime, maxScrapeTimeMs, maxRedirects = 3) {
+  let currentUrl = initialUrl;
+  let redirectCount = 0;
+
+  while (true) {
+    if (Date.now() - startTime > maxScrapeTimeMs) {
+      return {
+        ok: false,
+        finalUrl: currentUrl,
+        redirectCount: redirectCount,
+        skipReason: '実行時間の制限に近づいたため、記事本文の取得をスキップしました。'
+      };
+    }
+
+    const res = UrlFetchApp.fetch(currentUrl, {
+      muteHttpExceptions: true,
+      followRedirects: false
+    });
+    const code = res.getResponseCode();
+
+    if (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) {
+      if (redirectCount >= maxRedirects) {
+        return {
+          ok: false,
+          response: res,
+          finalUrl: currentUrl,
+          redirectCount: redirectCount,
+          skipReason: `リダイレクト回数が上限（${maxRedirects}回）を超えたため、記事本文の取得をスキップしました。`
+        };
+      }
+      const headers = typeof res.getHeaders === 'function' ? res.getHeaders() : null;
+      const location = getHeaderCaseInsensitive(headers, 'location');
+      const nextUrl = resolveRedirectUrl(currentUrl, location);
+      if (!nextUrl) {
+        return {
+          ok: false,
+          response: res,
+          finalUrl: currentUrl,
+          redirectCount: redirectCount,
+          skipReason: `リダイレクト先URLを解決できませんでした（HTTPステータス: ${code}）。`
+        };
+      }
+      redirectCount++;
+      console.log(`[スクレイピング リダイレクト ${redirectCount}/${maxRedirects}] ${currentUrl} -> ${nextUrl} - 累積経過時間: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return {
+      ok: true,
+      response: res,
+      finalUrl: currentUrl,
+      redirectCount: redirectCount
+    };
+  }
+}
+
 function syncAndNotify() {
   const startTime = Date.now();
   // 実行時間ガード用の安全閾値（GAS上限 360秒 / 6分 に対する多段階防御）
-  const MAX_ARTICLE_START_TIME_MS = 120 * 1000; // 2分00秒（新規記事の処理開始上限）
-  const MAX_SCRAPE_TIME_MS = 140 * 1000;        // 2分20秒（スクレイピング試行上限）
+  const MAX_ARTICLE_START_TIME_MS = 90 * 1000;  // 1分30秒（新規記事の処理開始上限）
+  const MAX_SCRAPE_TIME_MS = 140 * 1000;        // 2分20秒（スクレイピング試行・リダイレクト追跡上限）
   const MAX_GEMINI_TIME_MS = 160 * 1000;        // 2分40秒（Gemini API試行・リトライ・フォールバック上限）
   const MAX_HATENA_TIME_MS = 210 * 1000;        // 3分30秒（はてなブコメAPI取得上限）
   const MAX_SLACK_TIME_MS = 240 * 1000;         // 4分00秒（Slack通知送信上限）
   const SLOW_ATTEMPT_FALLBACK_MS = 15 * 1000;   // 15秒以上かかった失敗試行は同一モデル再試行せず即フォールバック
+  const FAST_MODEL_PROMOTION_THRESHOLD_MS = 20 * 1000; // 20秒以内で成功したモデルのみ次回記事の先頭へ昇格
+  const MAX_SCRAPE_REDIRECTS = 3;               // スクレイピング時の手動リダイレクト追跡上限
   const MAX_ARTICLES_PER_RUN = 3;               // 1回あたりの最大処理記事数
 
   const props = getProperties();
@@ -422,9 +548,9 @@ function syncAndNotify() {
   // 5. 各記事の処理
   let processedCount = 0;
   for (let i = 0; i < newArticles.length; i++) {
-    // 実行時間の安全監視: 2分00秒を超過している場合は残りの未着手記事を次回に回して正常終了
+    // 実行時間の安全監視: 1分30秒を超過している場合は残りの未着手記事を次回に回して正常終了
     if (Date.now() - startTime > MAX_ARTICLE_START_TIME_MS) {
-      console.warn(`GAS実行制限時間の安全閾値（2分00秒）に達したため、残りの記事の処理を安全に終了します（処理済: ${processedCount}件）。未着手の記事は次回実行時に再処理されます。`);
+      console.warn(`GAS実行制限時間の安全閾値（1分30秒）に達したため、残りの記事の処理を安全に終了します（処理済: ${processedCount}件）。未着手の記事は次回実行時に再処理されます。`);
       break;
     }
 
@@ -459,24 +585,31 @@ function syncAndNotify() {
         const scrapeStart = Date.now();
         console.log(`[スクレイピング開始] ${article.url} - 累積経過時間: ${((scrapeStart - startTime) / 1000).toFixed(1)}s`);
         try {
-          const pageRes = UrlFetchApp.fetch(article.url, {muteHttpExceptions: true});
-          const responseCode = pageRes.getResponseCode();
-          if (responseCode === 200) {
-            const headers = typeof pageRes.getHeaders === 'function' ? pageRes.getHeaders() : null;
-            const contentType = getHeaderCaseInsensitive(headers, 'content-type');
-            if (!isHtmlOrTextContentType(contentType)) {
-              scrapeSkipped = true;
-              scrapeSkipReason = `HTML/テキスト以外のコンテンツ（Content-Type: ${contentType}）のため、要約をスキップしました。`;
-              console.warn(`非テキストコンテンツのためスクレイピングスキップ (${contentType}): ${article.url}`);
-            } else {
-              const rawHtml = pageRes.getContentText();
-              textContent = extractPlainTextFromHtml(rawHtml);
-            }
-          } else {
-            // 200以外のステータスコード（ペイウォール、リダイレクト、複数ページ等）
+          const fetchResult = fetchArticlePageSafely(article.url, startTime, MAX_SCRAPE_TIME_MS, MAX_SCRAPE_REDIRECTS);
+          if (!fetchResult.ok) {
             scrapeSkipped = true;
-            scrapeSkipReason = `記事本文へのアクセスに失敗しました（HTTPステータス: ${responseCode}）。複数ページ構成やアクセス制限の可能性があります。`;
-            console.warn("スクレイピングスキップ (" + responseCode + "): " + article.url);
+            scrapeSkipReason = fetchResult.skipReason || "記事本文の取得をスキップしました。";
+            console.warn(`スクレイピング中断 (${fetchResult.skipReason}): ${article.url}`);
+          } else {
+            const pageRes = fetchResult.response;
+            const responseCode = pageRes.getResponseCode();
+            if (responseCode === 200) {
+              const headers = typeof pageRes.getHeaders === 'function' ? pageRes.getHeaders() : null;
+              const contentType = getHeaderCaseInsensitive(headers, 'content-type');
+              if (!isHtmlOrTextContentType(contentType)) {
+                scrapeSkipped = true;
+                scrapeSkipReason = `HTML/テキスト以外のコンテンツ（Content-Type: ${contentType}）のため、要約をスキップしました。`;
+                console.warn(`非テキストコンテンツのためスクレイピングスキップ (${contentType}): ${article.url}`);
+              } else {
+                const rawHtml = pageRes.getContentText();
+                textContent = extractPlainTextFromHtml(rawHtml);
+              }
+            } else {
+              // 200以外のステータスコード（ペイウォール、アクセス制限等）
+              scrapeSkipped = true;
+              scrapeSkipReason = `記事本文へのアクセスに失敗しました（HTTPステータス: ${responseCode}）。複数ページ構成やアクセス制限の可能性があります。`;
+              console.warn("スクレイピングスキップ (" + responseCode + "): " + article.url);
+            }
           }
         } catch (e) {
           scrapeSkipped = true;
@@ -523,6 +656,7 @@ function syncAndNotify() {
             }
           }
         ];
+        let skipSlackTimedOut = false;
         if (Date.now() - startTime <= MAX_SLACK_TIME_MS) {
           try {
             UrlFetchApp.fetch(props.SLACK_WEBHOOK_URL, {
@@ -535,12 +669,15 @@ function syncAndNotify() {
             console.error("スキップ通知のSlack送信失敗", e);
           }
         } else {
-          console.warn(`スキップ通知送信前に安全閾値（4分00秒）を超過したため、Slack通知をスキップします: ${article.url}`);
+          skipSlackTimedOut = true;
+          console.warn(`スキップ通知送信前に安全閾値（4分00秒）を超過したため、Slack通知をスキップし次回実行で再処理します: ${article.url}`);
         }
-        // スキップ記事もスプレッドシートに保存してカウント
-        sheet.insertRowBefore(1);
-        sheet.getRange(1, 1).setValue(article.url);
-        processedCount++;
+        // 時間超過でSlack送信自体をスキップした場合は未通知のため保存せず次回実行へ回す
+        if (!skipSlackTimedOut) {
+          sheet.insertRowBefore(1);
+          sheet.getRange(1, 1).setValue(article.url);
+          processedCount++;
+        }
         continue;
       }
       
@@ -552,6 +689,7 @@ function syncAndNotify() {
         const geminiStart = Date.now();
         console.log(`[Gemini要約開始] 候補モデル: ${JSON.stringify(activeModelList)} - 累積経過時間: ${((geminiStart - startTime) / 1000).toFixed(1)}s`);
         let successfulModel = null;
+        let successfulAttemptElapsedMs = null;
         try {
           const baseContents = [{
             parts: [{ text: `以下の記事本文を日本語で要約してください。\n\n${textContent}` }]
@@ -576,9 +714,12 @@ function syncAndNotify() {
                 break;
               }
               const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent?key=${props.GEMINI_API_KEY}`;
-              const useThinkingConfig = supportsThinkingBudgetZero(currentModel) && !modelsWithoutThinkingConfig[currentModel];
-              const generationConfig = useThinkingConfig
-                ? { maxOutputTokens: 2048, thinkingConfig: { thinkingBudget: 0 } }
+              const thinkingConfig = modelsWithoutThinkingConfig[currentModel]
+                ? null
+                : getThinkingConfigForModel(currentModel);
+              const useThinkingConfig = Boolean(thinkingConfig);
+              const generationConfig = thinkingConfig
+                ? { maxOutputTokens: 2048, thinkingConfig: thinkingConfig }
                 : { maxOutputTokens: 2048 };
               const payload = {
                 contents: baseContents,
@@ -603,12 +744,14 @@ function syncAndNotify() {
                       summary = candidate.content.parts[0].text;
                       succeeded = true;
                       successfulModel = currentModel;
+                      successfulAttemptElapsedMs = attemptElapsedMs;
                       break;
                     } else if (candidate.finishReason) {
                       summary = `要約を取得できませんでした (理由: ${candidate.finishReason})`;
                       console.warn(`Gemini API 判定ブロック: ${candidate.finishReason} - URL: ${article.url}`);
                       succeeded = true; // ブロックはモデルの判定結果のためリトライ・フォールバック不要
                       successfulModel = currentModel;
+                      successfulAttemptElapsedMs = attemptElapsedMs;
                       break;
                     }
                   }
@@ -690,9 +833,14 @@ function syncAndNotify() {
             geminiFatalError = true;
           }
 
-          // 成功したモデルがあれば、次回記事で優先利用（先頭に配置）
+          // 高速に成功したモデル（20秒以内）があれば、次回記事で優先利用（先頭に配置）
+          // 応答に時間がかかったフォールバックモデルを昇格させると次記事で6分超過の要因になるため昇格を見送る
           if (successfulModel && activeModelList[0] !== successfulModel) {
-            activeModelList = [successfulModel, ...activeModelList.filter(m => m !== successfulModel)];
+            if (successfulAttemptElapsedMs !== null && successfulAttemptElapsedMs <= FAST_MODEL_PROMOTION_THRESHOLD_MS) {
+              activeModelList = [successfulModel, ...activeModelList.filter(m => m !== successfulModel)];
+            } else {
+              console.warn(`モデル ${successfulModel} は応答に時間がかかったため（${successfulAttemptElapsedMs}ms > ${FAST_MODEL_PROMOTION_THRESHOLD_MS}ms）、次回記事での先頭昇格を見送ります。`);
+            }
           }
 
           if (!succeeded && !geminiFatalError) {
@@ -780,8 +928,10 @@ function syncAndNotify() {
       ];
       
       // e. Slackへの送信
+      let slackSkippedByTimeout = false;
       if (Date.now() - startTime > MAX_SLACK_TIME_MS) {
-        console.warn(`Slack通知送信前に安全閾値（4分00秒）を超過したため、Slack通知をスキップします: ${article.url}`);
+        slackSkippedByTimeout = true;
+        console.warn(`Slack通知送信前に安全閾値（4分00秒）を超過したため、Slack通知をスキップし次回実行で再処理します: ${article.url}`);
       } else {
         const slackStart = Date.now();
         console.log(`[Slack送信開始] ${article.url} - 累積経過時間: ${((slackStart - startTime) / 1000).toFixed(1)}s`);
@@ -799,10 +949,12 @@ function syncAndNotify() {
       }
       
       // f. スプレッドシートに送信済URLを保存 (先頭に挿入)
-      sheet.insertRowBefore(1);
-      sheet.getRange(1, 1).setValue(article.url);
-
-      processedCount++;
+      // 時間超過によりSlack送信をスキップした場合は未通知のため保存せず次回実行へ回す
+      if (!slackSkippedByTimeout) {
+        sheet.insertRowBefore(1);
+        sheet.getRange(1, 1).setValue(article.url);
+        processedCount++;
+      }
       console.log(`[記事処理完了 ${i + 1}/${newArticles.length}] 所要時間: ${Date.now() - articleStartTime}ms, 累積経過時間: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
     } catch (err) {
       console.error("記事の処理中に重大なエラーが発生しました (" + article.url + "): ", err);
@@ -1457,7 +1609,10 @@ if (typeof module !== 'undefined') {
     runCron,
     getAvailableGeminiModels,
     supportsThinkingBudgetZero,
+    getThinkingConfigForModel,
     isGeminiAuthOrKeyError,
+    resolveRedirectUrl,
+    fetchArticlePageSafely,
     extractPlainTextFromHtml,
     isHtmlOrTextContentType,
     syncAndNotify,
