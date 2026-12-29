@@ -182,7 +182,29 @@ function supportsThinkingBudgetZero(modelName) {
 }
 
 /**
- * モデル世代に応じた思考抑制用 thinkingConfig を返す
+ * モデル世代に応じた思考抑制用 thinkingConfig の段階的候補リストを返す
+ * - Gemini 2.5系: [{ thinkingBudget: 0 }, { thinkingBudget: 128 }]
+ *   （128 は思考無効化不可の Gemini 2.5 Pro 向け最小値）
+ * - Gemini 3.x以降（数値メジャーバージョン3以上）: [{ thinkingLevel: 'MINIMAL' }, { thinkingLevel: 'LOW' }]
+ * - その他（2.0系・omni系等）: []
+ * @param {string} modelName
+ * @returns {Object[]}
+ */
+function getThinkingConfigCandidatesForModel(modelName) {
+  if (!modelName || typeof modelName !== 'string') return [];
+  if (supportsThinkingBudgetZero(modelName)) {
+    return [{ thinkingBudget: 0 }, { thinkingBudget: 128 }];
+  }
+  const match = modelName.match(/^gemini-(\d+)(?:\.\d+)?-/i);
+  if (match && parseInt(match[1], 10) >= 3) {
+    return [{ thinkingLevel: 'MINIMAL' }, { thinkingLevel: 'LOW' }];
+  }
+  return [];
+}
+
+/**
+ * モデル世代に応じた思考抑制用 thinkingConfig（先頭候補）を返す
+ * 後方互換・テスト用ヘルパー（本番コードでは getThinkingConfigCandidatesForModel を使用）
  * - Gemini 2.5系: { thinkingBudget: 0 }
  * - Gemini 3.x以降（数値メジャーバージョン3以上）: { thinkingLevel: 'MINIMAL' }
  * - その他（2.0系・omni系等）: null
@@ -190,15 +212,27 @@ function supportsThinkingBudgetZero(modelName) {
  * @returns {Object|null}
  */
 function getThinkingConfigForModel(modelName) {
-  if (!modelName || typeof modelName !== 'string') return null;
-  if (supportsThinkingBudgetZero(modelName)) {
-    return { thinkingBudget: 0 };
-  }
-  const match = modelName.match(/^gemini-(\d+)(?:\.\d+)?-/i);
-  if (match && parseInt(match[1], 10) >= 3) {
-    return { thinkingLevel: 'MINIMAL' };
-  }
-  return null;
+  const candidates = getThinkingConfigCandidatesForModel(modelName);
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+/**
+ * HTTP 400 レスポンス本文が「モデルの思考機能自体の非対応」または
+ * 「thinkingConfig フィールド自体のスキーマ非対応」エラーかどうかを判定する
+ * （これらのみ thinkingConfig を外しても無制限思考にならないことが明確なため除外再試行を許可する。
+ *   値非対応や汎用 INVALID_ARGUMENT は無制限思考化を防ぐため false を返し段階緩和・フォールバックさせる）
+ * @param {string} errBody
+ * @returns {boolean}
+ */
+function isThinkingUnsupportedError(errBody) {
+  if (!errBody || typeof errBody !== 'string') return false;
+  const lower = errBody.toLowerCase();
+  return (
+    lower.includes('thinking is not supported') ||
+    lower.includes('thinking mode is not supported') ||
+    lower.includes('unknown name') ||
+    lower.includes('cannot find field')
+  );
 }
 
 /**
@@ -542,8 +576,8 @@ function syncAndNotify() {
   const MODEL_LIST = getAvailableGeminiModels(props.GEMINI_API_KEY);
   let activeModelList = [...MODEL_LIST];
   let geminiFatalError = false;
-  // thinkingConfig 非対応・設定不可が判明したモデルを記録（2件目以降での無駄な400リトライ防止）
-  const modelsWithoutThinkingConfig = {};
+  // モデルごとの思考抑制設定の段階状態を記録（2件目以降での無駄な400リトライ・無制限思考化を防止）
+  const modelThinkingStates = {};
 
   // 5. 各記事の処理
   let processedCount = 0;
@@ -699,10 +733,42 @@ function syncAndNotify() {
           let geminiTimeExceeded = false;
           let had400Failure = false;
           let allFailedWith400 = true;
+          let hasAttemptedAnyModel = false;
           for (let m = 0; m < activeModelList.length; m++) {
             const currentModel = activeModelList[m];
+            if (!modelThinkingStates[currentModel]) {
+              const candidates = getThinkingConfigCandidatesForModel(currentModel);
+              modelThinkingStates[currentModel] = {
+                candidates: candidates,
+                index: 0,
+                disabled: candidates.length === 0,
+                unboundedOnly: false,
+                unboundedLogEmitted: false
+              };
+            }
+            const thinkingState = modelThinkingStates[currentModel];
+            if (thinkingState.unboundedOnly) {
+              if (!thinkingState.unboundedLogEmitted) {
+                console.warn(`モデル ${currentModel} は最小思考抑制設定がすべて非対応のため、無制限思考による長時間ハングを防止してスキップします。`);
+                thinkingState.unboundedLogEmitted = true;
+              }
+              had400Failure = true;
+              continue;
+            }
+            let hasRemainingCandidate = false;
+            for (let nextIdx = m + 1; nextIdx < activeModelList.length; nextIdx++) {
+              const nextModel = activeModelList[nextIdx];
+              const nextState = modelThinkingStates[nextModel];
+              if (!nextState || !nextState.unboundedOnly) {
+                hasRemainingCandidate = true;
+                break;
+              }
+            }
             let attempt = 1;
-            const maxAttempts = 2;
+            // 実質的な中間フォールバックモデル（すでに別モデルを試行済み かつ 後続に未スキップ候補あり）は
+            // 過負荷503時に再試行せず即座に次の安定モデルへ切り替える
+            const maxAttempts = (hasAttemptedAnyModel && hasRemainingCandidate) ? 1 : 2;
+            hasAttemptedAnyModel = true;
             let delayMs = 1500;
             let shouldFallback = false;
 
@@ -714,13 +780,15 @@ function syncAndNotify() {
                 break;
               }
               const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent?key=${props.GEMINI_API_KEY}`;
-              const thinkingConfig = modelsWithoutThinkingConfig[currentModel]
+              const thinkingConfig = thinkingState.disabled
                 ? null
-                : getThinkingConfigForModel(currentModel);
+                : (thinkingState.candidates[thinkingState.index] || null);
               const useThinkingConfig = Boolean(thinkingConfig);
+              // 段階緩和時（LOW / 128）は思考トークン消費で要約本文が切り詰められないよう出力上限を増枠する
+              const maxOutputTokens = (useThinkingConfig && thinkingState.index > 0) ? 4096 : 2048;
               const generationConfig = thinkingConfig
-                ? { maxOutputTokens: 2048, thinkingConfig: thinkingConfig }
-                : { maxOutputTokens: 2048 };
+                ? { maxOutputTokens: maxOutputTokens, thinkingConfig: thinkingConfig }
+                : { maxOutputTokens: maxOutputTokens };
               const payload = {
                 contents: baseContents,
                 generationConfig: generationConfig
@@ -740,11 +808,37 @@ function syncAndNotify() {
                   const geminiData = JSON.parse(geminiRes.getContentText());
                   if (geminiData.candidates && geminiData.candidates.length > 0) {
                     const candidate = geminiData.candidates[0];
-                    if (candidate.content && candidate.content.parts && candidate.content.parts.length > 0) {
-                      summary = candidate.content.parts[0].text;
+                    const parts = (candidate.content && Array.isArray(candidate.content.parts))
+                      ? candidate.content.parts
+                      : [];
+                    let textPart = null;
+                    for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+                      const p = parts[pIdx];
+                      if (p && !p.thought && typeof p.text === 'string' && p.text.length > 0) {
+                        textPart = p;
+                        break;
+                      }
+                    }
+                    if (!textPart) {
+                      for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+                        const p = parts[pIdx];
+                        if (p && typeof p.text === 'string' && p.text.length > 0) {
+                          textPart = p;
+                          break;
+                        }
+                      }
+                    }
+                    if (textPart) {
+                      summary = textPart.text;
                       succeeded = true;
                       successfulModel = currentModel;
                       successfulAttemptElapsedMs = attemptElapsedMs;
+                      break;
+                    } else if (candidate.finishReason === 'MAX_TOKENS') {
+                      // 思考トークン消費等で本文空のまま上限到達した場合は異常系とみなして次候補へフォールバック
+                      console.warn(`モデル ${currentModel} が本文空で MAX_TOKENS に到達したため次候補モデルへフォールバックします - URL: ${article.url}`);
+                      allFailedWith400 = false;
+                      shouldFallback = true;
                       break;
                     } else if (candidate.finishReason) {
                       summary = `要約を取得できませんでした (理由: ${candidate.finishReason})`;
@@ -753,7 +847,25 @@ function syncAndNotify() {
                       successfulModel = currentModel;
                       successfulAttemptElapsedMs = attemptElapsedMs;
                       break;
+                    } else {
+                      console.warn(`モデル ${currentModel} が本文・finishReason ともに空の HTTP 200 応答を返したため次候補モデルへフォールバックします - URL: ${article.url}`);
+                      allFailedWith400 = false;
+                      shouldFallback = true;
+                      break;
                     }
+                  } else if (geminiData.promptFeedback && geminiData.promptFeedback.blockReason) {
+                    const blockReason = geminiData.promptFeedback.blockReason;
+                    summary = `要約を取得できませんでした (理由: ${blockReason})`;
+                    console.warn(`Gemini API プロンプトブロック: ${blockReason} - URL: ${article.url}`);
+                    succeeded = true;
+                    successfulModel = currentModel;
+                    successfulAttemptElapsedMs = attemptElapsedMs;
+                    break;
+                  } else {
+                    console.warn(`モデル ${currentModel} が空の candidates を返したため次候補モデルへフォールバックします - URL: ${article.url}`);
+                    allFailedWith400 = false;
+                    shouldFallback = true;
+                    break;
                   }
                 } else if (responseCode === 429) {
                   // レートリミット（無料枠制限 / Quota Exceeded）
@@ -787,11 +899,26 @@ function syncAndNotify() {
                     break;
                   }
                   if (useThinkingConfig) {
-                    // thinkingConfig 付きで 400 が返った場合はエラー文言に依存せず除外して同一モデルで即時再試行
-                    // （APIが汎用的な "Request contains an invalid argument." しか返さないケースに対応）
-                    console.warn(`モデル ${currentModel} で thinkingConfig 付きリクエストが拒否されたため除外して再試行します (${responseCode}): `, errBody);
-                    modelsWithoutThinkingConfig[currentModel] = true;
-                    continue;
+                    if (isThinkingUnsupportedError(errBody)) {
+                      // 思考機能自体の非対応またはフィールド未対応が明確な場合のみ thinkingConfig を除外して同一モデルで再試行
+                      console.warn(`モデル ${currentModel} で思考機能または thinkingConfig フィールドが非対応のため除外して再試行します (${responseCode}): `, errBody);
+                      thinkingState.disabled = true;
+                      continue;
+                    }
+                    if (thinkingState.index + 1 < thinkingState.candidates.length) {
+                      const prevConfig = thinkingState.candidates[thinkingState.index];
+                      thinkingState.index++;
+                      const nextConfig = thinkingState.candidates[thinkingState.index];
+                      console.warn(`モデル ${currentModel} で思考抑制設定 ${JSON.stringify(prevConfig)} が拒否されたため、${JSON.stringify(nextConfig)} へ段階緩和して再試行します (${responseCode}): `, errBody);
+                      continue;
+                    }
+                    // 値非対応・汎用400で候補を使い切った場合は、無制限思考による長時間ハングを防ぐため
+                    // thinkingConfig を外さず次候補モデルへフォールバックする
+                    console.warn(`モデル ${currentModel} は用意された思考抑制候補がすべて拒否されたため、無制限思考による長時間ハングを抑止して次候補モデルへフォールバックします (${responseCode}): `, errBody);
+                    thinkingState.unboundedOnly = true;
+                    had400Failure = true;
+                    shouldFallback = true;
+                    break;
                   }
                   // thinkingConfig なしでも 400 の場合はモデル固有の非互換の可能性があるため次候補へフォールバック
                   console.warn(`モデル ${currentModel} でリクエストエラー (${responseCode}): `, errBody);
@@ -1609,7 +1736,9 @@ if (typeof module !== 'undefined') {
     runCron,
     getAvailableGeminiModels,
     supportsThinkingBudgetZero,
+    getThinkingConfigCandidatesForModel,
     getThinkingConfigForModel,
+    isThinkingUnsupportedError,
     isGeminiAuthOrKeyError,
     resolveRedirectUrl,
     fetchArticlePageSafely,
