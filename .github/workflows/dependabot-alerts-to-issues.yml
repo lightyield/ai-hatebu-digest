@@ -2,8 +2,8 @@ name: Sync Dependabot Alerts to Issues
 
 on:
   schedule:
-    # 毎日 09:00 JST (00:00 UTC) に実行
-    - cron: '0 0 * * *'
+    # 毎時 17 分に実行（正時の混雑を回避）
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
