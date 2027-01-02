@@ -203,3 +203,8 @@ GitHub Actions を利用し、`main` ブランチへのマージ/プッシュを
 
 ### Dependabot alerts の自動 Issue 化
 [.github/workflows/dependabot-alerts-to-issues.yml](.github/workflows/dependabot-alerts-to-issues.yml) により、1 時間ごと（毎時 17 分、または手動実行 `workflow_dispatch`）にオープン中の Dependabot alerts を取得し、パッケージ単位で GitHub Issue（ラベル: `security`, `dependabot`）を自動作成・更新します。対象パッケージのアラートがすべて解消されると該当 Issue を自動的にクローズします。
+
+### 依存パッケージの `overrides` 運用方針
+- `package.json` の `overrides`（`glob`: `^15.0.14` / `minimatch`: `^11.0.33`）は、`jest`・`@google/clasp` の推移的 devDependencies に残る脆弱性（CVE-2026-162274, CVE-2026-162277, CVE-2026-162270, CVE-2026-162268, CVE-2026-162207 等）を解消するため設定しています。
+- 上流の `jest` / `@google/clasp` が該当パッチ済みバージョン以上へ追従したタイミングで、`overrides` は順次解除します。
+- `zod`（CVE-2023-54404）は `@google/clasp@3.4.1` が v3（`^3.25.76`）を必須とし v4 への強制変更は破壊的となるため（未使用の MCP サブコマンド経由・Dependabot `auto_dismissed` 済み）、上流対応待ちとします。
